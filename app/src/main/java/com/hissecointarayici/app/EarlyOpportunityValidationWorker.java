@@ -147,9 +147,10 @@ public class EarlyOpportunityValidationWorker extends Worker {
                     for (int j = 0; j < TARGETS.length; j++) {
                         String key = KEYS[j];
                         if (record.has(key)) continue;
-                        record.remove(key + "_missed");
-                        record.remove(key + "_missedAt");
                         if (age >= TARGETS[j] && hasPrice) {
+                            // A missed checkpoint is recoverable: clear its flag only after a valid quote arrives.
+                            record.remove(key + "_missed");
+                            record.remove(key + "_missedAt");
                             JSONObject checkpoint = new JSONObject();
                             checkpoint.put("price", quote.price);
                             checkpoint.put("returnPct", (quote.price / entry - 1.0) * 100.0);
@@ -160,9 +161,13 @@ public class EarlyOpportunityValidationWorker extends Worker {
                             checkpoint.put("late", age > TARGETS[j] + GRACE[j]);
                             checkpoint.put("exchangeCloseTime", quote.closeTime);
                             checkpoint.put("quoteAgeMs", Math.max(0L, quoteAgeMs));
-                            checkpoint.put("source", "Binance ticker; fresh last-trade timestamp verified; app capture time");
+                            checkpoint.put("source", "Binance latest trade; timestamp freshness verified; app capture time");
                             record.put(key, checkpoint);
                             measured++;
+                        } else if (age > TARGETS[j] + GRACE[j]) {
+                            // Do not silently leave overdue measurements pending forever.
+                            record.put(key + "_missed", true);
+                            if (!record.has(key + "_missedAt")) record.put(key + "_missedAt", completedAt);
                         }
                     }
                 }
@@ -338,6 +343,10 @@ public class EarlyOpportunityValidationWorker extends Worker {
     }
 
     private Quote fetchSingleQuote(String symbol) throws Exception {
+        // The 24h ticker may be missing or cached for an inactive pair. Ask the
+        // recent aggregate-trades endpoint for an independently timestamped last trade.
+        Quote tickerQuote = null;
+        Exception tickerFailure = null;
         HttpURLConnection connection = null;
         try {
             String encoded = URLEncoder.encode(symbol, "UTF-8");
@@ -345,7 +354,7 @@ public class EarlyOpportunityValidationWorker extends Worker {
             connection = (HttpURLConnection) url.openConnection();
             connection.setConnectTimeout(6000);
             connection.setReadTimeout(9000);
-            connection.setRequestProperty("User-Agent", "HisseCoinTarayici/3.1");
+            connection.setRequestProperty("User-Agent", "HisseCoinTarayici/3.2");
             int code = connection.getResponseCode();
             InputStream stream = code >= 200 && code < 300
                     ? connection.getInputStream() : connection.getErrorStream();
@@ -357,13 +366,49 @@ public class EarlyOpportunityValidationWorker extends Worker {
                 }
             }
             if (code < 200 || code >= 300)
-                throw new Exception("Binance HTTP " + code + ": " + shortText(body.toString()));
+                throw new Exception("Binance ticker HTTP " + code + ": " + shortText(body.toString()));
             JSONObject ticker = new JSONObject(body.toString());
-            double price = ticker.optDouble("lastPrice", 0.0);
-            long closeTime = ticker.optLong("closeTime", 0L);
-            return new Quote(price, closeTime);
+            tickerQuote = new Quote(ticker.optDouble("lastPrice", 0.0), ticker.optLong("closeTime", 0L));
+            if (isFresh(tickerQuote, System.currentTimeMillis())) return tickerQuote;
+        } catch (Exception e) {
+            tickerFailure = e;
         } finally {
             if (connection != null) connection.disconnect();
+        }
+
+        HttpURLConnection tradeConnection = null;
+        try {
+            String encoded = URLEncoder.encode(symbol, "UTF-8");
+            URL url = new URL("https://api.binance.com/api/v3/aggTrades?symbol=" + encoded + "&limit=1");
+            tradeConnection = (HttpURLConnection) url.openConnection();
+            tradeConnection.setConnectTimeout(6000);
+            tradeConnection.setReadTimeout(9000);
+            tradeConnection.setRequestProperty("User-Agent", "HisseCoinTarayici/3.2");
+            int code = tradeConnection.getResponseCode();
+            InputStream stream = code >= 200 && code < 300
+                    ? tradeConnection.getInputStream() : tradeConnection.getErrorStream();
+            StringBuilder body = new StringBuilder();
+            if (stream != null) {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) body.append(line);
+                }
+            }
+            if (code < 200 || code >= 300)
+                throw new Exception("Binance aggTrades HTTP " + code + ": " + shortText(body.toString()));
+            JSONArray trades = new JSONArray(body.toString());
+            if (trades.length() == 0) throw new Exception("Binance son işlem kaydı boş");
+            JSONObject trade = trades.getJSONObject(trades.length() - 1);
+            Quote latestTrade = new Quote(trade.optDouble("p", 0.0), trade.optLong("T", 0L));
+            if (isFresh(latestTrade, System.currentTimeMillis())) return latestTrade;
+            return latestTrade;
+        } catch (Exception tradeFailure) {
+            if (tickerQuote != null) return tickerQuote;
+            if (tickerFailure != null)
+                throw new Exception(shortText(safeMessage(tickerFailure) + " • Son işlem: " + safeMessage(tradeFailure)));
+            throw tradeFailure;
+        } finally {
+            if (tradeConnection != null) tradeConnection.disconnect();
         }
     }
 
