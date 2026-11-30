@@ -287,7 +287,12 @@ public class EarlyOpportunityActivity extends Activity {
                 : sma20>sma50 ? 8 : 0;
 
         int patternPoints = (divergence?8:0) + ((hammer||engulf||morning)?7:0);
-        double rewardRisk = supportDistance>0 ? resistanceDistance/supportDistance : 0;
+        // Estimate risk to a protective stop 0.5% below the recent support.
+        // This is deliberately more conservative than dividing target distance by
+        // support distance alone, which overstated reward/risk on tight support levels.
+        double estimatedStopRiskPct = supportDistance>0 ? supportDistance+0.50 : 0;
+        double rewardRisk = estimatedStopRiskPct>0 && resistanceDistance>0
+                ? resistanceDistance/estimatedStopRiskPct : 0;
         int riskRewardPoints = breakoutCandidate ? 8
                 : resistanceDistance<0 ? 0
                 : rewardRisk>=2.0?10:rewardRisk>=1.5?7:rewardRisk>=1.0?4:0;
