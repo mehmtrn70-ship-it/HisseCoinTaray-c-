@@ -91,6 +91,10 @@ public class EarlyOpportunityValidationWorker extends Worker {
         // retry that symbol directly. A bad symbol never prevents other signals from measuring.
         ArrayList<String> fallbackSymbols = new ArrayList<>();
         for (String symbol : dueSymbols) {
+            if (!symbol.matches("[A-Z0-9]{1,30}USDT")) {
+                quoteErrors.put(symbol, "Binance sembol kodu geçersiz; eski kayıt korundu");
+                continue;
+            }
             Quote quote = quotes.get(symbol);
             if (!isFresh(quote, System.currentTimeMillis())) {
                 fallbackSymbols.add(symbol);
@@ -230,7 +234,7 @@ public class EarlyOpportunityValidationWorker extends Worker {
             }
             if (due) {
                 String symbol = record.optString("symbol", "");
-                if (symbol.matches("[A-Z0-9]{1,30}USDT")) symbols.add(symbol);
+                if (!symbol.isEmpty()) symbols.add(symbol);
             }
         }
         return new ArrayList<>(symbols);
@@ -259,17 +263,23 @@ public class EarlyOpportunityValidationWorker extends Worker {
     private void fetchFallbackQuotes(List<String> symbols, Map<String, Quote> quotes,
             Map<String, String> errors, String bulkError) {
         if (symbols.isEmpty()) return;
+        ArrayList<String> validSymbols = new ArrayList<>();
+        for (String symbol : symbols) {
+            if (symbol.matches("[A-Z0-9]{1,30}USDT")) validSymbols.add(symbol);
+            else errors.put(symbol, "Binance sembol kodu geçersiz; eski kayıt korundu");
+        }
+        if (validSymbols.isEmpty()) return;
         ExecutorService pool = Executors.newFixedThreadPool(4);
         Map<String, Future<Quote>> futures = new HashMap<>();
-        int attempted = Math.min(symbols.size(), MAX_FALLBACK_SYMBOLS);
+        int attempted = Math.min(validSymbols.size(), MAX_FALLBACK_SYMBOLS);
         for (int i = 0; i < attempted; i++) {
-            final String symbol = symbols.get(i);
+            final String symbol = validSymbols.get(i);
             futures.put(symbol, pool.submit(new Callable<Quote>() {
                 @Override public Quote call() throws Exception { return fetchSingleQuote(symbol); }
             }));
         }
         for (int i = 0; i < attempted; i++) {
-            String symbol = symbols.get(i);
+            String symbol = validSymbols.get(i);
             try {
                 Quote quote = futures.get(symbol).get(15, TimeUnit.SECONDS);
                 if (isFresh(quote, System.currentTimeMillis())) quotes.put(symbol, quote);
@@ -288,8 +298,8 @@ public class EarlyOpportunityValidationWorker extends Worker {
                 errors.put(symbol, shortText(safeMessage(e)));
             }
         }
-        for (int i = attempted; i < symbols.size(); i++)
-            errors.put(symbols.get(i), "Sonraki kontrolde yeniden denenecek");
+        for (int i = attempted; i < validSymbols.size(); i++)
+            errors.put(validSymbols.get(i), "Sonraki kontrolde yeniden denenecek");
         pool.shutdownNow();
     }
 
