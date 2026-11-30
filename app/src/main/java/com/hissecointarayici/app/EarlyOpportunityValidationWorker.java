@@ -12,9 +12,21 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 public class EarlyOpportunityValidationWorker extends Worker {
     private static final String PREFS = "early_opportunity_v2";
@@ -28,15 +40,14 @@ public class EarlyOpportunityValidationWorker extends Worker {
         60L*60L*1000L, 4L*60L*60L*1000L, 24L*60L*60L*1000L,
         3L*24L*60L*60L*1000L, 7L*24L*60L*60L*1000L
     };
-    // Reject stale ticker snapshots: a checkpoint must represent a recent market quote.
-    private static final long MAX_QUOTE_AGE_MS = 15L * 60L * 1000L;
-    private static final long MAX_FUTURE_SKEW_MS = 5L * 60L * 1000L;
-    // Grace is now used only to label a measurement as late, never to discard it.
     private static final long[] GRACE = {
         20L*60L*1000L, 30L*60L*1000L, 2L*60L*60L*1000L,
         6L*60L*60L*1000L, 12L*60L*60L*1000L
     };
     private static final String[] KEYS = {"m1h","m4h","m24h","m3d","m7d"};
+    private static final long MAX_QUOTE_AGE_MS = 15L * 60L * 1000L;
+    private static final long MAX_FUTURE_SKEW_MS = 5L * 60L * 1000L;
+    private static final int MAX_FALLBACK_SYMBOLS = 30;
 
     public EarlyOpportunityValidationWorker(@NonNull Context context, @NonNull WorkerParameters params) {
         super(context, params);
@@ -55,19 +66,37 @@ public class EarlyOpportunityValidationWorker extends Worker {
             saveFailure(prefs, 0, 0, "Doğrulama kayıtları okunamadı");
             return Result.failure();
         }
-        if (initial.length() == 0) {
-            prefs.edit().putInt(LAST_UPDATED, 0).putInt(LAST_FAILED, 0)
-                    .putString(LAST_ERROR, "Henüz teyitli sinyal kaydı yok").commit();
+
+        List<String> dueSymbols = collectDueSymbols(initial, attemptAt);
+        if (dueSymbols.isEmpty()) {
+            int pending = countOutstanding(initial);
+            prefs.edit().putLong(LAST_SUCCESS, attemptAt)
+                    .putInt(LAST_UPDATED, 0).putInt(LAST_FAILED, 0)
+                    .putString(LAST_ERROR, "Ölçüm zamanı gelen kontrol yok • Bekleyen: " + pending)
+                    .commit();
+            EarlyOpportunityValidationScheduler.scheduleNext(context, 0L);
             return Result.success();
         }
 
-        Map<String, Quote> quotes;
+        Map<String, Quote> quotes = new HashMap<>();
+        Map<String, String> quoteErrors = new HashMap<>();
+        String bulkError = "";
         try {
-            quotes = fetchAllBinanceQuotes();
+            quotes.putAll(fetchAllBinanceQuotes());
         } catch (Exception e) {
-            saveFailure(prefs, 0, initial.length(), safeMessage(e));
-            return Result.retry();
+            bulkError = safeMessage(e);
         }
+
+        // If the bulk ticker response omits a due symbol or its last trade is stale,
+        // retry that symbol directly. A bad symbol never prevents other signals from measuring.
+        ArrayList<String> fallbackSymbols = new ArrayList<>();
+        for (String symbol : dueSymbols) {
+            Quote quote = quotes.get(symbol);
+            if (!isFresh(quote, System.currentTimeMillis())) {
+                fallbackSymbols.add(symbol);
+            }
+        }
+        fetchFallbackQuotes(fallbackSymbols, quotes, quoteErrors, bulkError);
 
         long completedAt = System.currentTimeMillis();
         int measured = 0;
@@ -76,11 +105,12 @@ public class EarlyOpportunityValidationWorker extends Worker {
         int missed = 0;
         boolean saved;
 
-        // Foreground scanner and background worker share this lock and the same JSON store.
         synchronized (EarlyOpportunityActivity.class) {
             try {
-                // Re-read after the network request so newer foreground records are not overwritten.
+                // Re-read after network calls so foreground additions are never overwritten.
                 JSONArray records = new JSONArray(prefs.getString(HISTORY_KEY, "[]"));
+                Set<String> missingDetails = new HashSet<>();
+
                 for (int i = 0; i < records.length(); i++) {
                     JSONObject record = records.optJSONObject(i);
                     if (record == null) continue;
@@ -94,26 +124,27 @@ public class EarlyOpportunityValidationWorker extends Worker {
                     Quote quote = quotes.get(symbol);
                     long quoteAgeMs = quote == null || quote.closeTime <= 0
                             ? Long.MAX_VALUE : completedAt - quote.closeTime;
-                    boolean hasPrice = quote != null && quote.price > 0
-                            && !Double.isNaN(quote.price) && !Double.isInfinite(quote.price)
-                            && quote.closeTime > 0
-                            && quoteAgeMs >= -MAX_FUTURE_SKEW_MS
-                            && quoteAgeMs <= MAX_QUOTE_AGE_MS;
+                    boolean hasPrice = isFresh(quote, completedAt);
                     boolean priceNeededNow = false;
                     for (int j = 0; j < TARGETS.length; j++) {
                         if (!record.has(KEYS[j]) && age >= TARGETS[j]) priceNeededNow = true;
                     }
-                    if (priceNeededNow && !hasPrice) missingPrice++;
+
+                    if (priceNeededNow && !hasPrice) {
+                        missingPrice++;
+                        String reason = quoteErrors.get(symbol);
+                        if (reason == null || reason.isEmpty()) {
+                            reason = quote == null ? "Binance sembolü döndürmedi"
+                                    : "Son işlem fiyatı 15 dakikadan eski";
+                        }
+                        if (missingDetails.size() < 5) missingDetails.add(symbol + ": " + reason);
+                    }
 
                     for (int j = 0; j < TARGETS.length; j++) {
                         String key = KEYS[j];
                         if (record.has(key)) continue;
-
-                        // Re-open old missed checkpoints; they can now be measured late with
-                        // their true elapsed time instead of being permanently discarded.
                         record.remove(key + "_missed");
                         record.remove(key + "_missedAt");
-
                         if (age >= TARGETS[j] && hasPrice) {
                             JSONObject checkpoint = new JSONObject();
                             checkpoint.put("price", quote.price);
@@ -125,14 +156,13 @@ public class EarlyOpportunityValidationWorker extends Worker {
                             checkpoint.put("late", age > TARGETS[j] + GRACE[j]);
                             checkpoint.put("exchangeCloseTime", quote.closeTime);
                             checkpoint.put("quoteAgeMs", Math.max(0L, quoteAgeMs));
-                            checkpoint.put("source", "Binance ticker lastPrice; fresh quote timestamp verified; app capture time");
+                            checkpoint.put("source", "Binance ticker; fresh last-trade timestamp verified; app capture time");
                             record.put(key, checkpoint);
                             measured++;
                         }
                     }
                 }
 
-                // These are cumulative outstanding checkpoints, not just changes in this run.
                 for (int i = 0; i < records.length(); i++) {
                     JSONObject record = records.optJSONObject(i);
                     if (record == null || record.optLong("entryAt", 0L) <= 0
@@ -144,14 +174,29 @@ public class EarlyOpportunityValidationWorker extends Worker {
                     }
                 }
 
+                StringBuilder error = new StringBuilder();
+                if (missingPrice > 0) {
+                    error.append("Fiyatı alınamayan sinyal: ").append(missingPrice);
+                    if (!missingDetails.isEmpty()) {
+                        error.append(" • ");
+                        int i = 0;
+                        for (String detail : missingDetails) {
+                            if (i++ > 0) error.append(" | ");
+                            error.append(detail);
+                        }
+                    }
+                    if (!bulkError.isEmpty() && missingDetails.isEmpty())
+                        error.append(" • Toplu fiyat listesi: ").append(bulkError);
+                } else {
+                    error.append("Fiyat hatası yok");
+                }
+                error.append(" • Bekleyen: ").append(pending).append(" • Kaçırılan: ").append(missed);
+
                 saved = prefs.edit().putString(HISTORY_KEY, records.toString())
                         .putLong(LAST_SUCCESS, completedAt)
                         .putInt(LAST_UPDATED, measured)
                         .putInt(LAST_FAILED, missingPrice)
-                        .putString(LAST_ERROR, (missingPrice > 0
-                                ? "Fiyatı alınamayan sinyal: " + missingPrice + " • "
-                                : "Hata yok • ")
-                                + "Bekleyen: " + pending + " • Kaçırılan: " + missed)
+                        .putString(LAST_ERROR, error.toString())
                         .commit();
             } catch (Exception e) {
                 saveFailure(prefs, measured, missingPrice, "Ölçüm kaydı hazırlanamadı: " + safeMessage(e));
@@ -160,10 +205,92 @@ public class EarlyOpportunityValidationWorker extends Worker {
         }
 
         if (!saved) return Result.retry();
-        // A missing/stale quote affects only that signal. Keep its checkpoint pending;
-        // do not put the entire worker into exponential backoff and delay other signals.
-        // The next 15-minute periodic pass will retry any still-pending checkpoint.
+
+        // A missing quote gets its own short retry window; healthy symbols were already saved.
+        EarlyOpportunityValidationScheduler.scheduleNext(context,
+                missingPrice > 0 ? 5L * 60L * 1000L : 0L);
         return Result.success();
+    }
+
+    private List<String> collectDueSymbols(JSONArray records, long now) {
+        Set<String> symbols = new HashSet<>();
+        for (int i = 0; i < records.length(); i++) {
+            JSONObject record = records.optJSONObject(i);
+            if (record == null) continue;
+            long entryAt = record.optLong("entryAt", 0L);
+            if (entryAt <= 0 || record.optDouble("entryPrice", 0.0) <= 0) continue;
+            long age = now - entryAt;
+            if (age < 0) continue;
+            boolean due = false;
+            for (int j = 0; j < TARGETS.length; j++) {
+                if (!record.has(KEYS[j]) && age >= TARGETS[j]) {
+                    due = true;
+                    break;
+                }
+            }
+            if (due) {
+                String symbol = record.optString("symbol", "");
+                if (symbol.matches("[A-Z0-9]{1,30}USDT")) symbols.add(symbol);
+            }
+        }
+        return new ArrayList<>(symbols);
+    }
+
+    private int countOutstanding(JSONArray records) {
+        int count = 0;
+        for (int i = 0; i < records.length(); i++) {
+            JSONObject record = records.optJSONObject(i);
+            if (record == null || record.optLong("entryAt", 0L) <= 0
+                    || record.optDouble("entryPrice", 0.0) <= 0) continue;
+            for (String key : KEYS) {
+                if (!record.has(key) && !record.optBoolean(key + "_missed", false)) count++;
+            }
+        }
+        return count;
+    }
+
+    private boolean isFresh(Quote quote, long now) {
+        if (quote == null || quote.price <= 0 || Double.isNaN(quote.price)
+                || Double.isInfinite(quote.price) || quote.closeTime <= 0) return false;
+        long age = now - quote.closeTime;
+        return age >= -MAX_FUTURE_SKEW_MS && age <= MAX_QUOTE_AGE_MS;
+    }
+
+    private void fetchFallbackQuotes(List<String> symbols, Map<String, Quote> quotes,
+            Map<String, String> errors, String bulkError) {
+        if (symbols.isEmpty()) return;
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        Map<String, Future<Quote>> futures = new HashMap<>();
+        int attempted = Math.min(symbols.size(), MAX_FALLBACK_SYMBOLS);
+        for (int i = 0; i < attempted; i++) {
+            final String symbol = symbols.get(i);
+            futures.put(symbol, pool.submit(new Callable<Quote>() {
+                @Override public Quote call() throws Exception { return fetchSingleQuote(symbol); }
+            }));
+        }
+        for (int i = 0; i < attempted; i++) {
+            String symbol = symbols.get(i);
+            try {
+                Quote quote = futures.get(symbol).get(15, TimeUnit.SECONDS);
+                if (isFresh(quote, System.currentTimeMillis())) quotes.put(symbol, quote);
+                else errors.put(symbol, "Tekil sorgu da güncel işlem fiyatı döndürmedi");
+            } catch (TimeoutException e) {
+                futures.get(symbol).cancel(true);
+                errors.put(symbol, "Tekil fiyat sorgusu zaman aşımına uğradı");
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                errors.put(symbol, shortText(cause == null ? "Tekil fiyat sorgusu başarısız" : safeMessage(cause)));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                errors.put(symbol, "Fiyat sorgusu kesildi");
+                break;
+            } catch (Exception e) {
+                errors.put(symbol, shortText(safeMessage(e)));
+            }
+        }
+        for (int i = attempted; i < symbols.size(); i++)
+            errors.put(symbols.get(i), "Sonraki kontrolde yeniden denenecek");
+        pool.shutdownNow();
     }
 
     private Map<String, Quote> fetchAllBinanceQuotes() throws Exception {
@@ -187,7 +314,7 @@ public class EarlyOpportunityValidationWorker extends Worker {
                     JSONObject ticker = array.optJSONObject(i);
                     if (ticker == null) continue;
                     String symbol = ticker.optString("symbol", "");
-                    if (!symbol.endsWith("USDT")) continue;
+                    if (!symbol.matches("[A-Z0-9]{1,30}USDT")) continue;
                     double price = ticker.optDouble("lastPrice", 0.0);
                     long closeTime = ticker.optLong("closeTime", 0L);
                     if (price > 0 && !Double.isNaN(price) && !Double.isInfinite(price))
@@ -200,12 +327,48 @@ public class EarlyOpportunityValidationWorker extends Worker {
         }
     }
 
+    private Quote fetchSingleQuote(String symbol) throws Exception {
+        HttpURLConnection connection = null;
+        try {
+            String encoded = URLEncoder.encode(symbol, "UTF-8");
+            URL url = new URL("https://api.binance.com/api/v3/ticker/24hr?symbol=" + encoded);
+            connection = (HttpURLConnection) url.openConnection();
+            connection.setConnectTimeout(6000);
+            connection.setReadTimeout(9000);
+            connection.setRequestProperty("User-Agent", "HisseCoinTarayici/3.1");
+            int code = connection.getResponseCode();
+            InputStream stream = code >= 200 && code < 300
+                    ? connection.getInputStream() : connection.getErrorStream();
+            StringBuilder body = new StringBuilder();
+            if (stream != null) {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) body.append(line);
+                }
+            }
+            if (code < 200 || code >= 300)
+                throw new Exception("Binance HTTP " + code + ": " + shortText(body.toString()));
+            JSONObject ticker = new JSONObject(body.toString());
+            double price = ticker.optDouble("lastPrice", 0.0);
+            long closeTime = ticker.optLong("closeTime", 0L);
+            return new Quote(price, closeTime);
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private String shortText(String value) {
+        if (value == null) return "Bilinmeyen hata";
+        String text = value.replace('\n', ' ').replace('\r', ' ').trim();
+        return text.length() > 100 ? text.substring(0, 100) : text;
+    }
+
     private void saveFailure(SharedPreferences prefs, int updated, int failed, String message) {
         prefs.edit().putInt(LAST_UPDATED, updated).putInt(LAST_FAILED, failed)
                 .putString(LAST_ERROR, message == null ? "Bilinmeyen hata" : message).commit();
     }
 
-    private String safeMessage(Exception e) {
+    private String safeMessage(Throwable e) {
         String message = e.getMessage();
         return message == null || message.trim().isEmpty() ? e.getClass().getSimpleName() : message;
     }

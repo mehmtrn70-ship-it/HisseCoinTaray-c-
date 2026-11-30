@@ -107,13 +107,13 @@ public class EarlyOpportunityActivity extends Activity {
                             && !Double.isNaN(tickerPrice) && !Double.isInfinite(tickerPrice)
                             && tickerTime>0 && tickerAge>=-MAX_FUTURE_SKEW_MS
                             && tickerAge<=MAX_TICKER_AGE_MS;
-                    if(symbol.endsWith("USDT") && freshTicker)
+                    if(isValidUsdtSymbol(symbol) && freshTicker)
                         livePrices.put(symbol,tickerPrice);
                     double quoteVol=t.optDouble("quoteVolume",0);
                     String base = symbol.endsWith("USDT") ? symbol.substring(0, symbol.length()-4) : "";
                     // Aday evrenine yalnızca güncel ve geçerli işlem fiyatı olan pariteleri al.
                     // Böylece eski ticker fiyatı kartta aday fiyatı veya teyit girdisi olamaz.
-                    if(symbol.endsWith("USDT") && freshTicker && !base.isEmpty()
+                    if(isValidUsdtSymbol(symbol) && freshTicker && !base.isEmpty()
                         && !isStableBase(base) && !isMetalBase(base) && !isLeveragedToken(base)
                         && quoteVol>0 && !Double.isNaN(quoteVol) && !Double.isInfinite(quoteVol)
                         && !Double.isNaN(change) && !Double.isInfinite(change)
@@ -172,6 +172,8 @@ public class EarlyOpportunityActivity extends Activity {
                 }
                 recordAndMeasureConfirmedSignals(found, livePrices, marketSnapshotAt);
                 saveNewSignals(found, livePrices, marketSnapshotAt);
+                // Schedule the next checkpoint close to its target time; periodic work remains the fallback.
+                EarlyOpportunityValidationScheduler.scheduleNext(this, 0L);
                 final int failures=failed, scanned=count;
                 runOnUiThread(() -> {
                     status.setText("İncelenen: "+scanned+" • Analiz hatası: "+failures+" • Aday: "+found.size()
@@ -188,8 +190,27 @@ public class EarlyOpportunityActivity extends Activity {
         });
     }
 
+    private boolean isValidUsdtSymbol(String symbol) {
+        return symbol != null && symbol.matches("[A-Z0-9]{1,30}USDT");
+    }
+    private String displayPair(String symbol) {
+        if (!isValidUsdtSymbol(symbol)) {
+            StringBuilder codePoints = new StringBuilder("GEÇERSİZ SEMBOL [");
+            if (symbol != null) {
+                for (int i = 0; i < symbol.length();) {
+                    int cp = symbol.codePointAt(i);
+                    if (codePoints.charAt(codePoints.length()-1) != '[') codePoints.append(" ");
+                    codePoints.append(String.format(Locale.US, "U+%04X", cp));
+                    i += Character.charCount(cp);
+                }
+            }
+            return codePoints.append("]").toString();
+        }
+        return symbol.substring(0, symbol.length()-4) + "/USDT";
+    }
+
     private boolean isStableBase(String b) {
-        return Arrays.asList("USDT","USDC","BUSD","FDUSD","TUSD","USDP","DAI","USDE",
+        return Arrays.asList("USDT","USDC","BUSD","FDUSD","TUSD","USDP","DAI","USDE","U",
             "USDS","USDD","USTC","FRAX","PYUSD","BFUSD","EUR","EURI","AEUR","RLUSD","USD1",
             "USDJ","USDX","GUSD","LUSD","SUSD","USDG","RWUSD").contains(b);
     }
@@ -652,7 +673,7 @@ public class EarlyOpportunityActivity extends Activity {
         GradientDrawable bg=new GradientDrawable();bg.setColor(Color.WHITE);bg.setCornerRadius(18);card.setBackground(bg);
         LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-1,-2);cp.setMargins(0,0,0,10);results.addView(card,cp);
         TextView head=new TextView(this);
-        head.setText(rank+". "+c.symbol+"   •   "+String.format(Locale.US,"%.0f/100",c.score));
+        head.setText(rank+". "+displayPair(c.symbol)+"   •   "+String.format(Locale.US,"%.0f/100",c.score));
         head.setTextSize(18);head.setTypeface(Typeface.DEFAULT,Typeface.BOLD);head.setTextColor(Color.rgb(25,65,105));card.addView(head);
         TextView category=new TextView(this);category.setText(c.category);category.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
         category.setTextColor(c.confirmed?Color.rgb(20,125,75):Color.rgb(175,105,25));card.addView(category);
