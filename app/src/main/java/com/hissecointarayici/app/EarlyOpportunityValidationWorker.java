@@ -411,7 +411,7 @@ public class EarlyOpportunityValidationWorker extends Worker {
             String tickerReason = tickerFailure != null ? safeMessage(tickerFailure)
                     : describeQuoteFreshness(tickerQuote, System.currentTimeMillis());
             String tradeReason = safeMessage(tradeFailure);
-            throw new Exception(shortText("Ticker: " + tickerReason + " • Son işlem: " + tradeReason));
+            throw new Exception(shortText("Ticker: " + tickerReason + " • aggTrades: " + tradeReason));
         } finally {
             if (tradeConnection != null) tradeConnection.disconnect();
         }
@@ -425,8 +425,15 @@ public class EarlyOpportunityValidationWorker extends Worker {
         long age = now - quote.closeTime;
         if (age < -MAX_FUTURE_SKEW_MS) return "İşlem zamanı gelecekte görünüyor";
         if (age > MAX_QUOTE_AGE_MS)
-            return "Son işlem " + (age / 60000L) + " dakika önce; 15 dakika sınırını aşıyor";
+            return "Son işlem " + formatAge(age) + " önce (>15 dk)";
         return "Fiyat güncellik kontrolünü geçemedi";
+    }
+
+    private String formatAge(long ageMs) {
+        long minutes = Math.max(0L, ageMs / 60000L);
+        if (minutes >= 1440L) return (minutes / 1440L) + " gün";
+        if (minutes >= 60L) return (minutes / 60L) + " sa";
+        return minutes + " dk";
     }
 
     private String shortText(String value) {
