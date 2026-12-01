@@ -36,6 +36,8 @@ public class EarlyOpportunityValidationWorker extends Worker {
     private static final String LAST_UPDATED = "validation_bg_last_updated";
     private static final String LAST_FAILED = "validation_bg_last_failed";
     private static final String LAST_FAILED_RECORDS = "validation_bg_last_failed_records";
+    private static final String LAST_STALE = "validation_bg_last_stale";
+    private static final String LAST_STALE_RECORDS = "validation_bg_last_stale_records";
     private static final String LAST_ERROR = "validation_bg_last_error";
     private static final long[] TARGETS = {
         60L*60L*1000L, 4L*60L*60L*1000L, 24L*60L*60L*1000L,
@@ -116,6 +118,8 @@ public class EarlyOpportunityValidationWorker extends Worker {
                 JSONArray records = new JSONArray(prefs.getString(HISTORY_KEY, "[]"));
                 Set<String> missingDetails = new java.util.LinkedHashSet<>();
                 Set<String> missingSymbols = new HashSet<>();
+                Set<String> staleSymbols = new HashSet<>();
+                int staleRecords = 0;
 
                 for (int i = 0; i < records.length(); i++) {
                     JSONObject record = records.optJSONObject(i);
@@ -143,6 +147,10 @@ public class EarlyOpportunityValidationWorker extends Worker {
                         if (reason == null || reason.isEmpty()) {
                             reason = quote == null ? "Binance sembolü döndürmedi"
                                     : "Son işlem fiyatı 15 dakikadan eski";
+                        }
+                        if (reason.contains("Son işlem") && reason.contains("önce")) {
+                            staleSymbols.add(symbol);
+                            staleRecords++;
                         }
                         if (missingDetails.size() < 8) missingDetails.add(symbol + ": " + reason);
                     }
@@ -188,7 +196,8 @@ public class EarlyOpportunityValidationWorker extends Worker {
 
                 StringBuilder error = new StringBuilder();
                 if (missingPrice > 0) {
-                    error.append("Fiyatı alınamayan sinyal: ").append(missingPrice);
+                    error.append("Ölçüm fiyatı bulunamayan: ").append(missingPrice);
+                    if (staleRecords > 0) error.append(" • Eski işlemli: ").append(staleSymbols.size()).append(" parite / ").append(staleRecords).append(" kayıt");
                     if (!missingDetails.isEmpty()) {
                         error.append(" • ");
                         int i = 0;
@@ -207,8 +216,10 @@ public class EarlyOpportunityValidationWorker extends Worker {
                 saved = prefs.edit().putString(HISTORY_KEY, records.toString())
                         .putLong(LAST_SUCCESS, completedAt)
                         .putInt(LAST_UPDATED, measured)
-                        .putInt(LAST_FAILED, missingSymbols.size())
-                        .putInt(LAST_FAILED_RECORDS, missingPrice)
+                        .putInt(LAST_FAILED, Math.max(0, missingSymbols.size() - staleSymbols.size()))
+                        .putInt(LAST_FAILED_RECORDS, Math.max(0, missingPrice - staleRecords))
+                        .putInt(LAST_STALE, staleSymbols.size())
+                        .putInt(LAST_STALE_RECORDS, staleRecords)
                         .putString(LAST_ERROR, error.toString())
                         .commit();
             } catch (Exception e) {

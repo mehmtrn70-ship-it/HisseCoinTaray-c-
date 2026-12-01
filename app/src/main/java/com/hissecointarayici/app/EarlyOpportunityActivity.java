@@ -658,6 +658,8 @@ public class EarlyOpportunityActivity extends Activity {
             int bgUpdated=p.getInt("validation_bg_last_updated",0);
             int bgFailed=p.getInt("validation_bg_last_failed",0);
             int bgFailedRecords=p.getInt("validation_bg_last_failed_records",0);
+            int bgStale=p.getInt("validation_bg_last_stale",0);
+            int bgStaleRecords=p.getInt("validation_bg_last_stale_records",0);
             String bgError=p.getString("validation_bg_last_error","");
             historyStatus.setText("Eski kayıt: "+legacy.length()
                 +" • Yeni teyitli sinyal: "+validated.length()
@@ -665,6 +667,7 @@ public class EarlyOpportunityActivity extends Activity {
                 +"\nZamanında: "+onTimeCounts+" • Gecikmeli: "+lateCounts+" (toplam "+lateMeasurements+")"
                 +"\nBekleyen: "+pendingCounts+" • Kaçırılan: "+missedCounts
                 +"\nArka plan son kontrol: "+bgText+" • Yeni ölçüm: "+bgUpdated+" • Fiyat hatası: "+bgFailed+" parite / "+bgFailedRecords+" kayıt"
+                +" • Eski işlemli: "+bgStale+" parite / "+bgStaleRecords+" kayıt"
                 +(bgError.isEmpty()?"":"\nDurum: "+bgError));
         } catch(Exception e) { historyStatus.setText("Sinyal ölçüm kayıtları hazırlanıyor."); }
     }
