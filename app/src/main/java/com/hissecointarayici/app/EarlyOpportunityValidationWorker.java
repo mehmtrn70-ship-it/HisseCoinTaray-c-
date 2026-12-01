@@ -35,6 +35,7 @@ public class EarlyOpportunityValidationWorker extends Worker {
     private static final String LAST_SUCCESS = "validation_bg_last_success";
     private static final String LAST_UPDATED = "validation_bg_last_updated";
     private static final String LAST_FAILED = "validation_bg_last_failed";
+    private static final String LAST_FAILED_RECORDS = "validation_bg_last_failed_records";
     private static final String LAST_ERROR = "validation_bg_last_error";
     private static final long[] TARGETS = {
         60L*60L*1000L, 4L*60L*60L*1000L, 24L*60L*60L*1000L,
@@ -113,7 +114,8 @@ public class EarlyOpportunityValidationWorker extends Worker {
             try {
                 // Re-read after network calls so foreground additions are never overwritten.
                 JSONArray records = new JSONArray(prefs.getString(HISTORY_KEY, "[]"));
-                Set<String> missingDetails = new HashSet<>();
+                Set<String> missingDetails = new java.util.LinkedHashSet<>();
+                Set<String> missingSymbols = new HashSet<>();
 
                 for (int i = 0; i < records.length(); i++) {
                     JSONObject record = records.optJSONObject(i);
@@ -136,12 +138,13 @@ public class EarlyOpportunityValidationWorker extends Worker {
 
                     if (priceNeededNow && !hasPrice) {
                         missingPrice++;
+                        missingSymbols.add(symbol);
                         String reason = quoteErrors.get(symbol);
                         if (reason == null || reason.isEmpty()) {
                             reason = quote == null ? "Binance sembolü döndürmedi"
                                     : "Son işlem fiyatı 15 dakikadan eski";
                         }
-                        if (missingDetails.size() < 5) missingDetails.add(symbol + ": " + reason);
+                        if (missingDetails.size() < 8) missingDetails.add(symbol + ": " + reason);
                     }
 
                     for (int j = 0; j < TARGETS.length; j++) {
@@ -204,7 +207,8 @@ public class EarlyOpportunityValidationWorker extends Worker {
                 saved = prefs.edit().putString(HISTORY_KEY, records.toString())
                         .putLong(LAST_SUCCESS, completedAt)
                         .putInt(LAST_UPDATED, measured)
-                        .putInt(LAST_FAILED, missingPrice)
+                        .putInt(LAST_FAILED, missingSymbols.size())
+                        .putInt(LAST_FAILED_RECORDS, missingPrice)
                         .putString(LAST_ERROR, error.toString())
                         .commit();
             } catch (Exception e) {
@@ -400,16 +404,29 @@ public class EarlyOpportunityValidationWorker extends Worker {
             if (trades.length() == 0) throw new Exception("Binance son işlem kaydı boş");
             JSONObject trade = trades.getJSONObject(trades.length() - 1);
             Quote latestTrade = new Quote(trade.optDouble("p", 0.0), trade.optLong("T", 0L));
-            if (isFresh(latestTrade, System.currentTimeMillis())) return latestTrade;
-            return latestTrade;
+            long checkedAt = System.currentTimeMillis();
+            if (isFresh(latestTrade, checkedAt)) return latestTrade;
+            throw new Exception(describeQuoteFreshness(latestTrade, checkedAt));
         } catch (Exception tradeFailure) {
-            if (tickerQuote != null) return tickerQuote;
-            if (tickerFailure != null)
-                throw new Exception(shortText(safeMessage(tickerFailure) + " • Son işlem: " + safeMessage(tradeFailure)));
-            throw tradeFailure;
+            String tickerReason = tickerFailure != null ? safeMessage(tickerFailure)
+                    : describeQuoteFreshness(tickerQuote, System.currentTimeMillis());
+            String tradeReason = safeMessage(tradeFailure);
+            throw new Exception(shortText("Ticker: " + tickerReason + " • Son işlem: " + tradeReason));
         } finally {
             if (tradeConnection != null) tradeConnection.disconnect();
         }
+    }
+
+    private String describeQuoteFreshness(Quote quote, long now) {
+        if (quote == null) return "Fiyat verisi yok";
+        if (quote.price <= 0 || Double.isNaN(quote.price) || Double.isInfinite(quote.price))
+            return "Geçersiz fiyat";
+        if (quote.closeTime <= 0) return "İşlem zaman damgası yok";
+        long age = now - quote.closeTime;
+        if (age < -MAX_FUTURE_SKEW_MS) return "İşlem zamanı gelecekte görünüyor";
+        if (age > MAX_QUOTE_AGE_MS)
+            return "Son işlem " + (age / 60000L) + " dakika önce; 15 dakika sınırını aşıyor";
+        return "Fiyat güncellik kontrolünü geçemedi";
     }
 
     private String shortText(String value) {
