@@ -38,6 +38,8 @@ public class EarlyOpportunityValidationWorker extends Worker {
     private static final String LAST_FAILED_RECORDS = "validation_bg_last_failed_records";
     private static final String LAST_STALE = "validation_bg_last_stale";
     private static final String LAST_STALE_RECORDS = "validation_bg_last_stale_records";
+    private static final String RATE_LIMIT_UNTIL = "validation_bg_rate_limit_until";
+    private static final String RATE_LIMIT_REASON = "validation_bg_rate_limit_reason";
     private static final String LAST_ERROR = "validation_bg_last_error";
     private static final long[] TARGETS = {
         60L*60L*1000L, 4L*60L*60L*1000L, 24L*60L*60L*1000L,
@@ -81,29 +83,56 @@ public class EarlyOpportunityValidationWorker extends Worker {
             return Result.success();
         }
 
+        long blockedUntil = prefs.getLong(RATE_LIMIT_UNTIL, 0L);
+        if (blockedUntil > System.currentTimeMillis()) {
+            long remaining = blockedUntil - System.currentTimeMillis();
+            String reason = prefs.getString(RATE_LIMIT_REASON, "Binance geçici istek sınırı");
+            prefs.edit().putInt(LAST_UPDATED, 0).putInt(LAST_FAILED, 0)
+                    .putInt(LAST_FAILED_RECORDS, 0)
+                    .putString(LAST_ERROR, reason + " • Yeniden deneme: "
+                            + new java.text.SimpleDateFormat("dd.MM HH:mm", java.util.Locale.getDefault())
+                                    .format(new java.util.Date(blockedUntil)))
+                    .commit();
+            EarlyOpportunityValidationScheduler.scheduleNext(context, remaining);
+            return Result.success();
+        }
+
         Map<String, Quote> quotes = new HashMap<>();
         Map<String, String> quoteErrors = new HashMap<>();
         String bulkError = "";
+        boolean rateLimited = false;
+        long rateLimitDelay = 0L;
         try {
             quotes.putAll(fetchAllBinanceQuotes());
+            prefs.edit().remove(RATE_LIMIT_UNTIL).remove(RATE_LIMIT_REASON).commit();
+        } catch (RateLimitException e) {
+            bulkError = safeMessage(e);
+            rateLimited = true;
+            rateLimitDelay = e.retryAfterMs;
+            long until = System.currentTimeMillis() + rateLimitDelay;
+            prefs.edit().putLong(RATE_LIMIT_UNTIL, until)
+                    .putString(RATE_LIMIT_REASON, "Binance istek sınırı (HTTP " + e.httpCode
+                            + "); istekler geçici olarak durduruldu").commit();
         } catch (Exception e) {
             bulkError = safeMessage(e);
         }
 
-        // If the bulk ticker response omits a due symbol or its last trade is stale,
-        // retry that symbol directly. A bad symbol never prevents other signals from measuring.
-        ArrayList<String> fallbackSymbols = new ArrayList<>();
+        // One bulk ticker request only. Never fan out per-symbol ticker/aggTrades
+        // requests when the bulk response is stale or incomplete.
         for (String symbol : dueSymbols) {
             if (!symbol.matches("[A-Z0-9]{1,30}USDT")) {
                 quoteErrors.put(symbol, "Binance sembol kodu geçersiz; eski kayıt korundu");
                 continue;
             }
             Quote quote = quotes.get(symbol);
-            if (!isFresh(quote, System.currentTimeMillis())) {
-                fallbackSymbols.add(symbol);
+            if (rateLimited) {
+                quoteErrors.put(symbol, "Binance istek sınırı; güvenli bekleme etkin");
+            } else if (!isFresh(quote, System.currentTimeMillis())) {
+                quoteErrors.put(symbol, quote == null
+                        ? "Toplu fiyat yanıtında sembol bulunamadı"
+                        : describeQuoteFreshness(quote, System.currentTimeMillis()));
             }
         }
-        fetchFallbackQuotes(fallbackSymbols, quotes, quoteErrors, bulkError);
 
         long completedAt = System.currentTimeMillis();
         int measured = 0;
@@ -146,9 +175,9 @@ public class EarlyOpportunityValidationWorker extends Worker {
                         String reason = quoteErrors.get(symbol);
                         if (reason == null || reason.isEmpty()) {
                             reason = quote == null ? "Binance sembolü döndürmedi"
-                                    : "Son işlem fiyatı 15 dakikadan eski";
+                                    : describeQuoteFreshness(quote, completedAt);
                         }
-                        if (reason.contains("Son işlem") && reason.contains("önce")) {
+                        if (!rateLimited && reason.contains("Son işlem") && reason.contains("önce")) {
                             staleSymbols.add(symbol);
                             staleRecords++;
                         }
@@ -216,11 +245,14 @@ public class EarlyOpportunityValidationWorker extends Worker {
                 saved = prefs.edit().putString(HISTORY_KEY, records.toString())
                         .putLong(LAST_SUCCESS, completedAt)
                         .putInt(LAST_UPDATED, measured)
-                        .putInt(LAST_FAILED, Math.max(0, missingSymbols.size() - staleSymbols.size()))
-                        .putInt(LAST_FAILED_RECORDS, Math.max(0, missingPrice - staleRecords))
+                        .putInt(LAST_FAILED, rateLimited ? 0 : Math.max(0, missingSymbols.size() - staleSymbols.size()))
+                        .putInt(LAST_FAILED_RECORDS, rateLimited ? 0 : Math.max(0, missingPrice - staleRecords))
                         .putInt(LAST_STALE, staleSymbols.size())
                         .putInt(LAST_STALE_RECORDS, staleRecords)
-                        .putString(LAST_ERROR, error.toString())
+                        .putString(LAST_ERROR, rateLimited
+                                ? "Binance istek sınırı (HTTP 418/429); fiyat ölçümleri bu turda atlandı • "
+                                        + "Güvenli bekleme: " + Math.max(1L, rateLimitDelay / 60000L) + " dk"
+                                : error.toString())
                         .commit();
             } catch (Exception e) {
                 saveFailure(prefs, measured, missingPrice, "Ölçüm kaydı hazırlanamadı: " + safeMessage(e));
@@ -232,7 +264,7 @@ public class EarlyOpportunityValidationWorker extends Worker {
 
         // A missing quote gets its own short retry window; healthy symbols were already saved.
         EarlyOpportunityValidationScheduler.scheduleNext(context,
-                missingPrice > 0 ? 5L * 60L * 1000L : 0L);
+                rateLimited ? rateLimitDelay : (missingPrice > 0 ? 15L * 60L * 1000L : 0L));
         return Result.success();
     }
 
@@ -332,7 +364,22 @@ public class EarlyOpportunityValidationWorker extends Worker {
             connection.setReadTimeout(20000);
             connection.setRequestProperty("User-Agent", "HisseCoinTarayici/3.0");
             int code = connection.getResponseCode();
-            if (code < 200 || code >= 300) throw new Exception("Binance HTTP " + code);
+            if (code < 200 || code >= 300) {
+                InputStream errorStream = connection.getErrorStream();
+                StringBuilder errorBody = new StringBuilder();
+                if (errorStream != null) {
+                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(errorStream, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = reader.readLine()) != null) errorBody.append(line);
+                    }
+                }
+                if (code == 418 || code == 429 || errorBody.toString().contains("-1003")) {
+                    long retryMs = retryAfterMs(connection, code);
+                    throw new RateLimitException(code, retryMs,
+                            "Binance HTTP " + code + ": " + shortText(errorBody.toString()));
+                }
+                throw new Exception("Binance HTTP " + code + ": " + shortText(errorBody.toString()));
+            }
             try (InputStream input = connection.getInputStream();
                  BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
                 StringBuilder body = new StringBuilder();
@@ -354,6 +401,27 @@ public class EarlyOpportunityValidationWorker extends Worker {
             }
         } finally {
             if (connection != null) connection.disconnect();
+        }
+    }
+
+    private long retryAfterMs(HttpURLConnection connection, int code) {
+        String header = connection.getHeaderField("Retry-After");
+        if (header != null) {
+            try {
+                long seconds = Long.parseLong(header.trim());
+                if (seconds > 0) return Math.max(60_000L, Math.min(seconds * 1000L, 24L * 60L * 60L * 1000L));
+            } catch (NumberFormatException ignored) { }
+        }
+        return code == 418 ? 60L * 60L * 1000L : 15L * 60L * 1000L;
+    }
+
+    private static final class RateLimitException extends Exception {
+        final int httpCode;
+        final long retryAfterMs;
+        RateLimitException(int httpCode, long retryAfterMs, String message) {
+            super(message);
+            this.httpCode = httpCode;
+            this.retryAfterMs = retryAfterMs;
         }
     }
 
