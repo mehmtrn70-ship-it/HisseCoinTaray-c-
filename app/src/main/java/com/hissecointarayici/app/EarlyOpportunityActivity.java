@@ -24,6 +24,12 @@ public class EarlyOpportunityActivity extends Activity {
     private static final long DUPLICATE_WINDOW = 12L * 60L * 60L * 1000L;
     private static final long MAX_TICKER_AGE_MS = 15L * 60L * 1000L;
     private static final long MAX_FUTURE_SKEW_MS = 5L * 60L * 1000L;
+    // One shared gate spaces foreground Binance requests across all analysis workers.
+    private static final Object BINANCE_REQUEST_LOCK = new Object();
+    private static long nextBinanceRequestAt = 0L;
+    private static final long BINANCE_MIN_REQUEST_GAP_MS = 400L;
+    private static final String RATE_LIMIT_UNTIL = "foreground_binance_rate_limit_until";
+    private static final String RATE_LIMIT_REASON = "foreground_binance_rate_limit_reason";
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -134,7 +140,9 @@ public class EarlyOpportunityActivity extends Activity {
                 int failed=0;
                 // Use one overall scan deadline. Per-future 40s waits could otherwise
                 // add up hundreds of times and leave queued HTTP tasks running after UI completion.
-                long scanDeadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(180);
+                long scanDeadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(360);
+                boolean rateLimited=false;
+                int rateLimitedTasks=0;
                 for(Future<Candidate> future:futures) {
                     long remaining=scanDeadline-System.nanoTime();
                     if(remaining<=0) {
@@ -152,6 +160,21 @@ public class EarlyOpportunityActivity extends Activity {
                         Thread.currentThread().interrupt();
                         failed++;
                         break;
+                    } catch(CancellationException e) {
+                        // Tasks cancelled after a rate-limit response are not analysis errors.
+                    } catch(CancellationException e) {
+                        // Cancelled tasks after a rate-limit response are not analysis errors.
+                    } catch(ExecutionException e) {
+                        Throwable cause=e.getCause();
+                        if(cause instanceof RateLimitException) {
+                            rateLimited=true;
+                            rateLimitedTasks++;
+                            for(Future<Candidate> pendingFuture:futures) {
+                                if(!pendingFuture.isDone()) pendingFuture.cancel(true);
+                            }
+                            break;
+                        }
+                        failed++;
                     } catch(Exception e) {
                         failed++;
                     }
@@ -170,13 +193,18 @@ public class EarlyOpportunityActivity extends Activity {
                         candidate.reasons += "\nGüncel Binance fiyatı zaman sınırında doğrulanamadı • Alım teyidi bekleniyor";
                     }
                 }
-                recordAndMeasureConfirmedSignals(found, livePrices, marketSnapshotAt);
-                saveNewSignals(found, livePrices, marketSnapshotAt);
+                // A rate-limited partial scan must not create new signal records or virtual-test entries.
+                if(!rateLimited) {
+                    recordAndMeasureConfirmedSignals(found, livePrices, marketSnapshotAt);
+                    saveNewSignals(found, livePrices, marketSnapshotAt);
+                }
                 // Schedule the next checkpoint close to its target time; periodic work remains the fallback.
                 EarlyOpportunityValidationScheduler.scheduleNext(this, 0L);
                 final int failures=failed, scanned=count;
+                final boolean wasRateLimited=rateLimited;
                 runOnUiThread(() -> {
                     status.setText("İncelenen: "+scanned+" • Analiz hatası: "+failures+" • Aday: "+found.size()
+                        +(wasRateLimited?"\nBinance HTTP 418/429 sınırı: tarama güvenli biçimde durduruldu; tamamlanmamış görevler iptal edildi.":"")
                         +"\nGünlük değişimi -%20 ile +%10 arasındaki pariteler incelendi; yatay hareket edenler de dahil. Skor tahmin garantisi değildir.");
                     int shown=Math.min(15,found.size());
                     if(shown==0) addMessage("Şu an filtreleri geçen aday bulunamadı. Daha sonra tekrar dene.");
@@ -184,6 +212,8 @@ public class EarlyOpportunityActivity extends Activity {
                     updateHistoryLabel();
                     running=false;
                 });
+            } catch(RateLimitException e) {
+                runOnUiThread(() -> { status.setText("Binance HTTP "+e.httpCode+" istek sınırı. Tarama durduruldu; güvenli bekleme süresi kaydedildi."); running=false; updateHistoryLabel(); });
             } catch(Exception e) {
                 runOnUiThread(() -> { status.setText("Veri alınamadı: "+safe(e.getMessage())); running=false; });
             }
@@ -352,19 +382,84 @@ public class EarlyOpportunityActivity extends Activity {
         return s;
     }
     private JSONArray getArray(String address) throws Exception {
+        awaitBinanceRequestSlot();
         HttpURLConnection c=(HttpURLConnection)new URL(address).openConnection();
-        c.setConnectTimeout(10000); c.setReadTimeout(15000);
-        c.setRequestProperty("User-Agent","HisseCoinTarayici/2.0");
+        c.setConnectTimeout(10000); c.setReadTimeout(20000);
+        c.setRequestProperty("User-Agent","HisseCoinTarayici/3.0");
         try {
             int code=c.getResponseCode();
             InputStream in=code>=200&&code<300?c.getInputStream():c.getErrorStream();
-            BufferedReader br=new BufferedReader(new InputStreamReader(in,"UTF-8"));
-            StringBuilder sb=new StringBuilder(); String line;
-            while((line=br.readLine())!=null) sb.append(line);
-            br.close();
-            if(code<200||code>=300) throw new IOException("HTTP "+code);
-            return new JSONArray(sb.toString());
+            StringBuilder sb=new StringBuilder();
+            if(in!=null) {
+                try(BufferedReader br=new BufferedReader(new InputStreamReader(in,"UTF-8"))) {
+                    String line;
+                    while((line=br.readLine())!=null) sb.append(line);
+                }
+            }
+            String body=sb.toString();
+            if(code<200||code>=300) {
+                if(code==418||code==429||body.contains("-1003")) {
+                    long retryMs=foregroundRetryAfterMs(c,code);
+                    String weight=c.getHeaderField("X-MBX-USED-WEIGHT-1M");
+                    SharedPreferences prefs=getSharedPreferences(PREFS,MODE_PRIVATE);
+                    long until=System.currentTimeMillis()+retryMs;
+                    prefs.edit().putLong(RATE_LIMIT_UNTIL,until)
+                            .putString(RATE_LIMIT_REASON,"HTTP "+code
+                                    +(weight==null?"":" • kullanılan ağırlık/1dk: "+weight))
+                            .commit();
+                    throw new RateLimitException(code,retryMs,
+                            "Binance HTTP "+code+" • Retry-After: "+Math.max(1L,retryMs/1000L)+" sn");
+                }
+                throw new IOException("HTTP "+code+" • "+shortError(body));
+            }
+            return new JSONArray(body);
         } finally { c.disconnect(); }
+    }
+
+    private void awaitBinanceRequestSlot() throws Exception {
+        synchronized(BINANCE_REQUEST_LOCK) {
+            SharedPreferences prefs=getSharedPreferences(PREFS,MODE_PRIVATE);
+            long now=System.currentTimeMillis();
+            long cooldownUntil=prefs.getLong(RATE_LIMIT_UNTIL,0L);
+            if(cooldownUntil>now)
+                throw new RateLimitException(429,cooldownUntil-now,
+                        prefs.getString(RATE_LIMIT_REASON,"Binance geçici istek sınırı"));
+            long wait=Math.max(0L,nextBinanceRequestAt-now);
+            if(wait>0) Thread.sleep(wait);
+            now=System.currentTimeMillis();
+            cooldownUntil=prefs.getLong(RATE_LIMIT_UNTIL,0L);
+            if(cooldownUntil>now)
+                throw new RateLimitException(429,cooldownUntil-now,
+                        prefs.getString(RATE_LIMIT_REASON,"Binance geçici istek sınırı"));
+            nextBinanceRequestAt=now+BINANCE_MIN_REQUEST_GAP_MS;
+        }
+    }
+
+    private long foregroundRetryAfterMs(HttpURLConnection connection,int code) {
+        String header=connection.getHeaderField("Retry-After");
+        if(header!=null) {
+            try {
+                long seconds=Long.parseLong(header.trim());
+                if(seconds>0) return Math.max(60000L,Math.min(seconds*1000L,24L*60L*60L*1000L));
+            } catch(NumberFormatException ignored) { }
+        }
+        return code==418?60L*60L*1000L:15L*60L*1000L;
+    }
+
+    private String shortError(String body) {
+        if(body==null||body.isEmpty()) return "yanıt gövdesi boş";
+        String clean=body.replace('\n',' ').replace('\r',' ').trim();
+        return clean.length()>120?clean.substring(0,120):clean;
+    }
+
+    private static final class RateLimitException extends IOException {
+        final int httpCode;
+        final long retryAfterMs;
+        RateLimitException(int httpCode,long retryAfterMs,String message) {
+            super(message);
+            this.httpCode=httpCode;
+            this.retryAfterMs=retryAfterMs;
+        }
     }
     private double ratio(ArrayList<Double> v) {
         int n=v.size(); if(n<22)return 1;
@@ -661,6 +756,11 @@ public class EarlyOpportunityActivity extends Activity {
             int bgStale=p.getInt("validation_bg_last_stale",0);
             int bgStaleRecords=p.getInt("validation_bg_last_stale_records",0);
             String bgError=p.getString("validation_bg_last_error","");
+            long foregroundUntil=p.getLong(RATE_LIMIT_UNTIL,0L);
+            String foregroundError=p.getString(RATE_LIMIT_REASON,"");
+            String foregroundWait=foregroundUntil>System.currentTimeMillis()
+                    ? "\nÖn plan Binance beklemesi: "+foregroundError+" • kalan "+Math.max(1L,(foregroundUntil-System.currentTimeMillis())/60000L)+" dk"
+                    : "";
             historyStatus.setText("Eski kayıt: "+legacy.length()
                 +" • Yeni teyitli sinyal: "+validated.length()
                 +"\nÖlçülen 1s/4s/24s/3g/7g: "+counts
@@ -668,7 +768,8 @@ public class EarlyOpportunityActivity extends Activity {
                 +"\nBekleyen: "+pendingCounts+" • Kaçırılan: "+missedCounts
                 +"\nArka plan son kontrol: "+bgText+" • Yeni ölçüm: "+bgUpdated+" • Fiyat hatası: "+bgFailed+" parite / "+bgFailedRecords+" kayıt"
                 +" • Eski işlemli: "+bgStale+" parite / "+bgStaleRecords+" kayıt"
-                +(bgError.isEmpty()?"":"\nDurum: "+bgError));
+                +(bgError.isEmpty()?"":"\nDurum: "+bgError)
+                +foregroundWait);
         } catch(Exception e) { historyStatus.setText("Sinyal ölçüm kayıtları hazırlanıyor."); }
     }
     private int dp(float value) {
