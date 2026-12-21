@@ -162,6 +162,8 @@ public class EarlyOpportunityActivity extends Activity {
                         break;
                     } catch(CancellationException e) {
                         // Tasks cancelled after a rate-limit response are not analysis errors.
+                    } catch(CancellationException e) {
+                        // Cancelled tasks after a rate-limit response are not analysis errors.
                     } catch(ExecutionException e) {
                         Throwable cause=e.getCause();
                         if(cause instanceof RateLimitException) {
@@ -198,11 +200,11 @@ public class EarlyOpportunityActivity extends Activity {
                 }
                 // Schedule the next checkpoint close to its target time; periodic work remains the fallback.
                 EarlyOpportunityValidationScheduler.scheduleNext(this, 0L);
-                final int failures=failed, scanned=count, limited=rateLimitedTasks;
+                final int failures=failed, scanned=count;
                 final boolean wasRateLimited=rateLimited;
                 runOnUiThread(() -> {
                     status.setText("İncelenen: "+scanned+" • Analiz hatası: "+failures+" • Aday: "+found.size()
-                        +(wasRateLimited?"\nBinance HTTP 418/429 sınırı: tarama güvenli biçimde durduruldu; "+limited+" görev etkilendi. Yeniden deneme zamanı kayıtlı bekleme süresine göre belirlenecek.":"")
+                        +(wasRateLimited?"\nBinance HTTP 418/429 sınırı: tarama güvenli biçimde durduruldu; tamamlanmamış görevler iptal edildi.":"")
                         +"\nGünlük değişimi -%20 ile +%10 arasındaki pariteler incelendi; yatay hareket edenler de dahil. Skor tahmin garantisi değildir.");
                     int shown=Math.min(15,found.size());
                     if(shown==0) addMessage("Şu an filtreleri geçen aday bulunamadı. Daha sonra tekrar dene.");
