@@ -26,3 +26,5 @@ jobs:
           gradle-version: '9.7.1'
       - name: Compile release Java sources (no APK)
         run: gradle :app:compileReleaseJavaWithJavac --no-daemon --stacktrace
+
+# Re-run compile verification after the Java catch-block fix.
