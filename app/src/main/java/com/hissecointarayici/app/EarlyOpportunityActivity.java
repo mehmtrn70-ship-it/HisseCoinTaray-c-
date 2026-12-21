@@ -161,8 +161,6 @@ public class EarlyOpportunityActivity extends Activity {
                         failed++;
                         break;
                     } catch(CancellationException e) {
-                        // Tasks cancelled after a rate-limit response are not analysis errors.
-                    } catch(CancellationException e) {
                         // Cancelled tasks after a rate-limit response are not analysis errors.
                     } catch(ExecutionException e) {
                         Throwable cause=e.getCause();
