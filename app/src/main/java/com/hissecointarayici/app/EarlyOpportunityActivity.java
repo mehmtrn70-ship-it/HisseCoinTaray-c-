@@ -160,6 +160,8 @@ public class EarlyOpportunityActivity extends Activity {
                         Thread.currentThread().interrupt();
                         failed++;
                         break;
+                    } catch(CancellationException e) {
+                        // Tasks cancelled after a rate-limit response are not analysis errors.
                     } catch(ExecutionException e) {
                         Throwable cause=e.getCause();
                         if(cause instanceof RateLimitException) {
@@ -208,6 +210,8 @@ public class EarlyOpportunityActivity extends Activity {
                     updateHistoryLabel();
                     running=false;
                 });
+            } catch(RateLimitException e) {
+                runOnUiThread(() -> { status.setText("Binance HTTP "+e.httpCode+" istek sınırı. Tarama durduruldu; güvenli bekleme süresi kaydedildi."); running=false; updateHistoryLabel(); });
             } catch(Exception e) {
                 runOnUiThread(() -> { status.setText("Veri alınamadı: "+safe(e.getMessage())); running=false; });
             }
@@ -750,6 +754,11 @@ public class EarlyOpportunityActivity extends Activity {
             int bgStale=p.getInt("validation_bg_last_stale",0);
             int bgStaleRecords=p.getInt("validation_bg_last_stale_records",0);
             String bgError=p.getString("validation_bg_last_error","");
+            long foregroundUntil=p.getLong(RATE_LIMIT_UNTIL,0L);
+            String foregroundError=p.getString(RATE_LIMIT_REASON,"");
+            String foregroundWait=foregroundUntil>System.currentTimeMillis()
+                    ? "\nÖn plan Binance beklemesi: "+foregroundError+" • kalan "+Math.max(1L,(foregroundUntil-System.currentTimeMillis())/60000L)+" dk"
+                    : "";
             historyStatus.setText("Eski kayıt: "+legacy.length()
                 +" • Yeni teyitli sinyal: "+validated.length()
                 +"\nÖlçülen 1s/4s/24s/3g/7g: "+counts
@@ -757,7 +766,8 @@ public class EarlyOpportunityActivity extends Activity {
                 +"\nBekleyen: "+pendingCounts+" • Kaçırılan: "+missedCounts
                 +"\nArka plan son kontrol: "+bgText+" • Yeni ölçüm: "+bgUpdated+" • Fiyat hatası: "+bgFailed+" parite / "+bgFailedRecords+" kayıt"
                 +" • Eski işlemli: "+bgStale+" parite / "+bgStaleRecords+" kayıt"
-                +(bgError.isEmpty()?"":"\nDurum: "+bgError));
+                +(bgError.isEmpty()?"":"\nDurum: "+bgError)
+                +foregroundWait);
         } catch(Exception e) { historyStatus.setText("Sinyal ölçüm kayıtları hazırlanıyor."); }
     }
     private int dp(float value) {
