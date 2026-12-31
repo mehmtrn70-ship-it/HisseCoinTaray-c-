@@ -175,6 +175,7 @@ public class EarlyOpportunityActivity extends Activity {
                         if(cause instanceof RateLimitException) {
                             rateLimited=true;
                             rateLimitedTasks++;
+                            addScanError(scanErrors,failedSymbol,"BINANCE İSTEK SINIRI","BINANCE_RATE_LIMIT",safe(cause.getMessage()));
                             for(Future<Candidate> pendingFuture:futures) {
                                 if(!pendingFuture.isDone()) pendingFuture.cancel(true);
                             }
@@ -517,20 +518,20 @@ public class EarlyOpportunityActivity extends Activity {
     }
 
     private String diagnosticsSummary(List<JSONObject> errors) {
-        if(errors==null || errors.isEmpty()) return "\\nHata ayrıntısı: Bu taramada kaydedilmiş analiz hatası yok.";
+        if(errors==null || errors.isEmpty()) return "\nHata ayrıntısı: Bu taramada kaydedilmiş analiz hatası yok.";
         LinkedHashMap<String,Integer> groups=new LinkedHashMap<>();
         for(JSONObject error:errors) {
             String key=error.optString("stage","ANALİZ")+" / "+error.optString("type","UNKNOWN");
             groups.put(key,groups.containsKey(key)?groups.get(key)+1:1);
         }
-        StringBuilder out=new StringBuilder("\\nHata dağılımı: ");
+        StringBuilder out=new StringBuilder("\nHata dağılımı: ");
         boolean first=true;
         for(Map.Entry<String,Integer> entry:groups.entrySet()) {
             if(!first) out.append(" • ");
             out.append(entry.getKey()).append(": ").append(entry.getValue());
             first=false;
         }
-        out.append("\\nSon hata örnekleri: ");
+        out.append("\nSon hata örnekleri: ");
         int limit=Math.min(8,errors.size());
         for(int i=0;i<limit;i++) {
             if(i>0) out.append(" | ");
