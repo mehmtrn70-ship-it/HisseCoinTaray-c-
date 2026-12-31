@@ -3,6 +3,7 @@ package com.hissecointarayici.app;
 import android.app.Activity;
 import android.os.Bundle;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.*;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -17,6 +18,7 @@ import java.util.concurrent.*;
 public class EarlyOpportunityActivity extends Activity {
     private LinearLayout results;
     private TextView status, historyStatus;
+    private ProgressBar scanProgress;
     private final ExecutorService workers = Executors.newFixedThreadPool(6);
     private volatile boolean running = false;
     private static final String PREFS = "early_opportunity_v2";
@@ -65,6 +67,13 @@ public class EarlyOpportunityActivity extends Activity {
         Button scan = new Button(this); scan.setText("ADAYLARI TARA");
         status = new TextView(this); status.setText("Tarama başlatılmaya hazır.");
         status.setPadding(4,12,4,12); root.addView(status);
+        scanProgress = new ProgressBar(this);
+        scanProgress.setIndeterminate(true);
+        scanProgress.setVisibility(View.GONE);
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(dp(36),dp(36));
+        progressParams.gravity = Gravity.CENTER_HORIZONTAL;
+        progressParams.bottomMargin = dp(6);
+        root.addView(scanProgress,progressParams);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
@@ -96,10 +105,12 @@ public class EarlyOpportunityActivity extends Activity {
     private void startScan() {
         if(running) return;
         running=true; results.removeAllViews();
-        status.setText("Piyasa evreni ve geçmiş sinyal kayıtları alınıyor...");
+        scanProgress.setVisibility(View.VISIBLE);
+        status.setText("Piyasa verileri alınıyor...");
         workers.execute(() -> {
             try {
                 JSONArray tickers = getArray("https://api.binance.com/api/v3/ticker/24hr");
+                runOnUiThread(() -> status.setText("Geçmiş sinyal kayıtları güncelleniyor..."));
                 long tickerSnapshotAt = System.currentTimeMillis();
                 HashMap<String,Double> livePrices = new HashMap<>();
                 ArrayList<JSONObject> ranked = new ArrayList<>();
@@ -130,6 +141,7 @@ public class EarlyOpportunityActivity extends Activity {
                 }
                 long marketSnapshotAt = System.currentTimeMillis();
                 updateTrackedRecords(livePrices, marketSnapshotAt);
+                runOnUiThread(() -> status.setText("İlk 300 yüksek hacimli parite analiz ediliyor..."));
                 ranked.sort((a,b)->Double.compare(b.optDouble("quoteVolume",0),a.optDouble("quoteVolume",0)));
                 int count=Math.min(300,ranked.size());
                 ArrayList<Future<Candidate>> futures=new ArrayList<>();
@@ -217,6 +229,7 @@ public class EarlyOpportunityActivity extends Activity {
                 final boolean wasRateLimited=rateLimited;
                 final String diagnosticText=diagnosticsSummary(scanErrors);
                 runOnUiThread(() -> {
+                    scanProgress.setVisibility(View.GONE);
                     status.setText("İncelenen: "+scanned+" • Analiz hatası: "+failures+" • Aday: "+found.size()
                         +(wasRateLimited?"\nBinance HTTP 418/429 sınırı: tarama güvenli biçimde durduruldu; tamamlanmamış görevler iptal edildi.":"")
                         +diagnosticText
@@ -228,9 +241,9 @@ public class EarlyOpportunityActivity extends Activity {
                     running=false;
                 });
             } catch(RateLimitException e) {
-                runOnUiThread(() -> { status.setText("Binance HTTP "+e.httpCode+" istek sınırı. Tarama durduruldu; güvenli bekleme süresi kaydedildi."); running=false; updateHistoryLabel(); });
+                runOnUiThread(() -> { scanProgress.setVisibility(View.GONE); status.setText("Binance HTTP "+e.httpCode+" istek sınırı. Tarama durduruldu; güvenli bekleme süresi kaydedildi."); running=false; updateHistoryLabel(); });
             } catch(Exception e) {
-                runOnUiThread(() -> { status.setText("Veri alınamadı: "+safe(e.getMessage())); running=false; });
+                runOnUiThread(() -> { scanProgress.setVisibility(View.GONE); status.setText("Veri alınamadı: "+safe(e.getMessage())); running=false; });
             }
         });
     }
