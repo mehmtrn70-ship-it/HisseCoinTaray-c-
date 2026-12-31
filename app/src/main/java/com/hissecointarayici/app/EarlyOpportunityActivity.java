@@ -30,6 +30,7 @@ public class EarlyOpportunityActivity extends Activity {
     private static final long BINANCE_MIN_REQUEST_GAP_MS = 400L;
     private static final String RATE_LIMIT_UNTIL = "foreground_binance_rate_limit_until";
     private static final String RATE_LIMIT_REASON = "foreground_binance_rate_limit_reason";
+    private static final String ANALYSIS_DIAGNOSTICS = "analysis_error_diagnostics_v1";
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -137,16 +138,21 @@ public class EarlyOpportunityActivity extends Activity {
                     futures.add(workers.submit(() -> analyze(t)));
                 }
                 ArrayList<Candidate> found=new ArrayList<>();
+                ArrayList<JSONObject> scanErrors=new ArrayList<>();
                 int failed=0;
                 // Use one overall scan deadline. Per-future 40s waits could otherwise
                 // add up hundreds of times and leave queued HTTP tasks running after UI completion.
                 long scanDeadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(360);
                 boolean rateLimited=false;
                 int rateLimitedTasks=0;
-                for(Future<Candidate> future:futures) {
+                for(int taskIndex=0;taskIndex<futures.size();taskIndex++) {
+                    Future<Candidate> future=futures.get(taskIndex);
+                    String failedSymbol=ranked.get(taskIndex).optString("symbol","UNKNOWN");
                     long remaining=scanDeadline-System.nanoTime();
                     if(remaining<=0) {
                         failed++;
+                        addScanError(scanErrors,failedSymbol,"TARAMA ZAMAN SINIRI","TIMEOUT",
+                                "Genel tarama süresi doldu; görev tamamlanamadı.");
                         future.cancel(true);
                         continue;
                     }
@@ -155,10 +161,12 @@ public class EarlyOpportunityActivity extends Activity {
                         if(c!=null) found.add(c);
                     } catch(TimeoutException e) {
                         failed++;
+                        addScanError(scanErrors,failedSymbol,"ANALİZ ZAMAN AŞIMI","TIMEOUT",safe(e.getMessage()));
                         future.cancel(true);
                     } catch(InterruptedException e) {
                         Thread.currentThread().interrupt();
                         failed++;
+                        addScanError(scanErrors,failedSymbol,"TARAMA KESİLDİ","INTERRUPTED",safe(e.getMessage()));
                         break;
                     } catch(CancellationException e) {
                         // Cancelled tasks after a rate-limit response are not analysis errors.
@@ -173,8 +181,13 @@ public class EarlyOpportunityActivity extends Activity {
                             break;
                         }
                         failed++;
+                        Throwable root=cause==null?e:cause;
+                        addScanError(scanErrors,failedSymbol,
+                                root instanceof AnalysisException?((AnalysisException)root).stage:"ANALİZ",
+                                classifyError(root),safe(root.getMessage()));
                     } catch(Exception e) {
                         failed++;
+                        addScanError(scanErrors,failedSymbol,"ANALİZ","UNEXPECTED",safe(e.getMessage()));
                     }
                 }
                 for(Future<Candidate> future:futures) {
@@ -198,11 +211,14 @@ public class EarlyOpportunityActivity extends Activity {
                 }
                 // Schedule the next checkpoint close to its target time; periodic work remains the fallback.
                 EarlyOpportunityValidationScheduler.scheduleNext(this, 0L);
+                saveAnalysisDiagnostics(scanErrors, marketSnapshotAt, rateLimited);
                 final int failures=failed, scanned=count;
                 final boolean wasRateLimited=rateLimited;
+                final String diagnosticText=diagnosticsSummary(scanErrors);
                 runOnUiThread(() -> {
                     status.setText("İncelenen: "+scanned+" • Analiz hatası: "+failures+" • Aday: "+found.size()
                         +(wasRateLimited?"\nBinance HTTP 418/429 sınırı: tarama güvenli biçimde durduruldu; tamamlanmamış görevler iptal edildi.":"")
+                        +diagnosticText
                         +"\nGünlük değişimi -%20 ile +%10 arasındaki pariteler incelendi; yatay hareket edenler de dahil. Skor tahmin garantisi değildir.");
                     int shown=Math.min(15,found.size());
                     if(shown==0) addMessage("Şu an filtreleri geçen aday bulunamadı. Daha sonra tekrar dene.");
@@ -252,10 +268,27 @@ public class EarlyOpportunityActivity extends Activity {
 
     private Candidate analyze(JSONObject ticker) throws Exception {
         String symbol=ticker.getString("symbol");
-        JSONArray k15=getArray("https://api.binance.com/api/v3/klines?symbol="+symbol+"&interval=15m&limit=100");
-        JSONArray k1h=getArray("https://api.binance.com/api/v3/klines?symbol="+symbol+"&interval=1h&limit=60");
-        Series a=parse(k15), b=parse(k1h);
-        if(a.close.size()<45 || b.close.size()<30) return null;
+        JSONArray k15;
+        try {
+            k15=getArray("https://api.binance.com/api/v3/klines?symbol="+symbol+"&interval=15m&limit=100");
+        } catch(Exception e) {
+            throw new AnalysisException(symbol,"15 DK MUM VERİSİ",classifyError(e),safe(e.getMessage()),e);
+        }
+        JSONArray k1h;
+        try {
+            k1h=getArray("https://api.binance.com/api/v3/klines?symbol="+symbol+"&interval=1h&limit=60");
+        } catch(Exception e) {
+            throw new AnalysisException(symbol,"1 SAAT MUM VERİSİ",classifyError(e),safe(e.getMessage()),e);
+        }
+        Series a,b;
+        try {
+            a=parse(k15); b=parse(k1h);
+        } catch(Exception e) {
+            throw new AnalysisException(symbol,"MUM VERİSİ OKUMA", "INVALID_DATA",safe(e.getMessage()),e);
+        }
+        if(a.close.size()<45 || b.close.size()<30)
+            throw new AnalysisException(symbol,"YETERSİZ MUM VERİSİ","INSUFFICIENT_DATA",
+                    "15dk kapanmış mum: "+a.close.size()+" (min 45), 1s kapanmış mum: "+b.close.size()+" (min 30)",null);
         int n=a.close.size();
         double last=a.close.get(n-1);
         double displayPrice=ticker.optDouble("lastPrice",last);
@@ -442,6 +475,79 @@ public class EarlyOpportunityActivity extends Activity {
             } catch(NumberFormatException ignored) { }
         }
         return code==418?60L*60L*1000L:15L*60L*1000L;
+    }
+
+    private String classifyError(Throwable error) {
+        String message=error==null?"":String.valueOf(error.getMessage()).toLowerCase(Locale.ROOT);
+        if(error instanceof RateLimitException || message.contains("http 429") || message.contains("http 418")
+                || message.contains("-1003")) return "BINANCE_RATE_LIMIT";
+        if(message.contains("http 5")) return "BINANCE_SERVER";
+        if(message.contains("http 4")) return "BINANCE_HTTP";
+        if(error instanceof SocketTimeoutException || message.contains("timeout") || message.contains("timed out"))
+            return "NETWORK_TIMEOUT";
+        if(error instanceof UnknownHostException || message.contains("unable to resolve host"))
+            return "NETWORK_DNS";
+        if(error instanceof JSONException || message.contains("json")) return "INVALID_JSON";
+        if(error instanceof InterruptedException) return "INTERRUPTED";
+        return "ANALYSIS_EXCEPTION";
+    }
+
+    private void addScanError(List<JSONObject> errors,String symbol,String stage,String type,String detail) {
+        try {
+            JSONObject item=new JSONObject();
+            item.put("symbol",symbol);
+            item.put("stage",stage);
+            item.put("type",type);
+            item.put("detail",detail==null?"Bilinmeyen hata":detail);
+            item.put("time",System.currentTimeMillis());
+            errors.add(item);
+        } catch(Exception ignored) { }
+    }
+
+    private void saveAnalysisDiagnostics(List<JSONObject> errors,long scanAt,boolean rateLimited) {
+        try {
+            JSONArray saved=new JSONArray();
+            for(JSONObject error:errors) saved.put(error);
+            getSharedPreferences(PREFS,MODE_PRIVATE).edit()
+                    .putString(ANALYSIS_DIAGNOSTICS,saved.toString())
+                    .putLong("analysis_diagnostics_last_scan",scanAt)
+                    .putBoolean("analysis_diagnostics_rate_limited",rateLimited)
+                    .commit();
+        } catch(Exception ignored) { }
+    }
+
+    private String diagnosticsSummary(List<JSONObject> errors) {
+        if(errors==null || errors.isEmpty()) return "\\nHata ayrıntısı: Bu taramada kaydedilmiş analiz hatası yok.";
+        LinkedHashMap<String,Integer> groups=new LinkedHashMap<>();
+        for(JSONObject error:errors) {
+            String key=error.optString("stage","ANALİZ")+" / "+error.optString("type","UNKNOWN");
+            groups.put(key,groups.containsKey(key)?groups.get(key)+1:1);
+        }
+        StringBuilder out=new StringBuilder("\\nHata dağılımı: ");
+        boolean first=true;
+        for(Map.Entry<String,Integer> entry:groups.entrySet()) {
+            if(!first) out.append(" • ");
+            out.append(entry.getKey()).append(": ").append(entry.getValue());
+            first=false;
+        }
+        out.append("\\nSon hata örnekleri: ");
+        int limit=Math.min(8,errors.size());
+        for(int i=0;i<limit;i++) {
+            if(i>0) out.append(" | ");
+            JSONObject error=errors.get(i);
+            out.append(error.optString("symbol","?")).append(" — ")
+                    .append(error.optString("stage","?")).append(" — ")
+                    .append(error.optString("type","?"));
+        }
+        return out.toString();
+    }
+
+    private static final class AnalysisException extends Exception {
+        final String symbol,stage,type;
+        AnalysisException(String symbol,String stage,String type,String detail,Throwable cause) {
+            super(detail,cause);
+            this.symbol=symbol; this.stage=stage; this.type=type;
+        }
     }
 
     private String shortError(String body) {
